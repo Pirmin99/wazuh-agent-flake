@@ -238,7 +238,11 @@ in
             agent.succeed(f"test $(systemctl show -P NRestarts wazuh-{d}) = 0")
 
     with subtest("state left by 4.x is taken over"):
-        agent.succeed("systemctl stop wazuh-agent.target")
+        # As nixos-rebuild does for changed units: stopping only the target
+        # returns before the services are down, and a start that comes too soon
+        # cancels the pending stop of the setup, which then does not run again.
+        units = ["agent-setup", *daemons]
+        agent.succeed("systemctl stop wazuh-agent.target " + " ".join(f"wazuh-{u}" for u in units))
         agent.succeed(
             f"cd {home} && rm VERSION.json && mkdir -p queue/alerts"
             " && echo 4.x > queue/fim/db/fim.db && echo 4.x > queue/syscollector/db/local.db"
