@@ -71,7 +71,14 @@ let
       clientKeyFile = "/run/secrets/wazuh-agent-key";
     };
   };
-  minimal = evalAgent { managerAddress = "wazuh.example.org"; };
+  minimal = evalAgent {
+    managerAddress = "wazuh.example.org";
+    enrollmentTokenFile = "/run/secrets/wazuh-enrollment-token";
+  };
+  unverified = evalAgent {
+    managerAddress = "wazuh.example.org";
+    tls.verificationMode = "none";
+  };
 
   units = full.systemd.units;
   rendered = text (
@@ -131,7 +138,42 @@ let
       };
       message = "cannot be combined";
     }
+    # Nothing to verify the manager with: a plain 4.x configuration.
+    {
+      settings.managerAddress = "wazuh.example.org";
+      message = "accept any server";
+    }
+    {
+      settings = {
+        managerAddress = "wazuh.example.org";
+        enrollmentPasswordFile = "/run/secrets/wazuh-enrollment-password";
+      };
+      message = "accept any server";
+    }
   ];
+
+  # settings that settle how the manager is verified, on top of managerAddress
+  trusted = [
+    { enrollmentTokenFile = "/run/secrets/wazuh-enrollment-token"; }
+    { tls.caFile = "/etc/ssl/wazuh-ca.pem"; }
+    {
+      tls = {
+        caFile = "/etc/ssl/wazuh-ca.pem";
+        verificationMode = "full";
+      };
+    }
+    { tls.verificationMode = "full"; }
+    { tls.verificationMode = "system"; }
+    { tls.verificationMode = "none"; }
+  ];
+
+  notTrusted = lib.filter (
+    settings:
+    let
+      config = evalOptions (settings // { managerAddress = "wazuh.example.org"; });
+    in
+    failures config != [ ] || config.warnings != [ ]
+  ) trusted;
 
   notRefused = lib.filter (
     case: !lib.any (lib.hasInfix case.message) (failures (evalOptions case.settings))
@@ -139,10 +181,6 @@ let
 
   # settings that must be accepted with a warning → part of the warning
   warned = [
-    {
-      settings.managerAddress = "wazuh.example.org";
-      message = "without any verification";
-    }
     {
       settings.managerPort = 1514;
       message = "legacy";
@@ -160,9 +198,11 @@ in
 
 assert lib.assertMsg (failures full == [ ]) "unexpected: ${toString (failures full)}";
 assert lib.assertMsg (failures minimal == [ ]) "unexpected: ${toString (failures minimal)}";
+assert lib.assertMsg (failures unverified == [ ]) "unexpected: ${toString (failures unverified)}";
 assert lib.assertMsg (full.warnings == [ ]) "unexpected: ${toString full.warnings}";
 assert lib.assertMsg (notRefused == [ ])
   "not refused: ${lib.concatMapStringsSep ", " (c: c.message) notRefused}";
+assert lib.assertMsg (notTrusted == [ ]) "not accepted: ${builtins.toJSON notTrusted}";
 assert lib.assertMsg (notWarned == [ ])
   "no warning: ${lib.concatMapStringsSep ", " (c: c.message) notWarned}";
 
@@ -171,6 +211,7 @@ pkgs.runCommand "wazuh-module-eval-check"
     inherit rendered;
     fullConf = ossecConfOf full;
     minimalConf = ossecConfOf minimal;
+    unverifiedConf = ossecConfOf unverified;
     passAsFile = [ "rendered" ];
     nativeBuildInputs = [ pkgs.libxml2 ];
   }
@@ -185,7 +226,7 @@ pkgs.runCommand "wazuh-module-eval-check"
     grep -q "WAZUH_AGENT_HOME=/var/lib/wazuh-agent" "$renderedPath"
     grep -q "ExecReload=.* kill --signal=SIGUSR1 .*wazuh-agentd.service" "$renderedPath"
 
-    for conf in $fullConf $minimalConf; do
+    for conf in $fullConf $minimalConf $unverifiedConf; do
       xmllint --noout $conf
       # 4.x elements the 5.0 agent ignores
       refute -E "<(client|client_buffer|server|address|protocol|crypto_method|max_interval)>" $conf
@@ -193,8 +234,11 @@ pkgs.runCommand "wazuh-module-eval-check"
 
     xpath() { xmllint --xpath "string(/ossec_config/$2)" "$1"; }
     test "$(xpath $minimalConf agent/manager/endpoint)" = "wazuh.example.org:1517/wazuh-manager"
-    test "$(xpath $minimalConf agent/enrollment/enabled)" = no
+    test "$(xpath $minimalConf agent/enrollment/enabled)" = yes
     refute "<ssl>" $minimalConf
+
+    test "$(xpath $unverifiedConf agent/enrollment/enabled)" = no
+    test "$(xpath $unverifiedConf agent/ssl/verification_mode)" = none
 
     test "$(xpath $fullConf agent/manager/endpoint)" = "[2001:db8::1]:1517/"
     test "$(xpath $fullConf agent/enrollment/enabled)" = yes

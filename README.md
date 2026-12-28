@@ -42,7 +42,7 @@ AI helped to create this module. Contributions welcome.
 | :------------------------ | :--------------------------------------: | :----------------------------------------------------------------------------- |
 | managerPort               | 1517                                     | HTTPS port of the manager, for events and enrollment                           |
 | managerPathPrefix         | wazuh-manager                            | URL prefix of the manager's endpoints (`global_prefix` there); "" for none     |
-| tls.verificationMode      | null                                     | full, certificate, system or none; null leaves it to the agent, see below      |
+| tls.verificationMode      | null                                     | full, certificate, system or none; null needs a token or a CA, see below       |
 | tls.caFile                | null                                     | CA that signed the manager's certificate; not needed with an enrollment token  |
 | tls.clientCertificateFile | null                                     | Client certificate for mTLS                                                    |
 | tls.clientKeyFile         | null                                     | Private key of the client certificate (runtime path)                           |
@@ -60,14 +60,20 @@ user can read. Pass a string such as `"/run/secrets/..."`, not a path literal.
 
 ### TLS verification
 
-With `tls.verificationMode = null` the agent follows the upstream default:
+You have to say how the agent verifies the manager, otherwise evaluation fails.
+One of these is enough:
 
-- `tls.caFile` set: `certificate` (the CA is checked, the host name is not)
-- CA installed by an enrollment token: `full` (CA and host name)
-- neither: **`none`**, any server is accepted. The module warns about this.
+- `enrollmentTokenFile`: the token pins the manager's CA; CA and host name are
+  checked
+- `tls.caFile` and `tls.verificationMode = "full"`: the same with your own copy
+  of the CA. With `caFile` alone the agent does not check the host name.
+- `tls.verificationMode = "system"`: the manager has a certificate from a
+  publicly trusted CA
+- `tls.verificationMode = "none"`: accept any server
 
-Use an enrollment token, or `tls.caFile` together with
-`tls.verificationMode = "full"`.
+`"full"` without `caFile` or a token is for agents that already have
+`/var/lib/wazuh-agent/etc/certs/root-ca.pem`; without that file the agent
+refuses to start.
 
 ### Enrollment
 
@@ -86,7 +92,8 @@ With the shared password, if the manager has `<auth><use_password>` enabled:
         tls.verificationMode = "full";
     };
 
-By hand, with `wazuh-agentd` stopped (`agent-auth` no longer exists):
+By hand, with `wazuh-agentd` stopped (`agent-auth` no longer exists). Set
+`tls.verificationMode = "full"`; the token installs the CA it needs:
 
     sudo systemctl stop wazuh-agent.target
     sudo wazuh-agent-auth --token-file /path/to/token   # or the token on stdin
@@ -137,7 +144,8 @@ What changes in the configuration:
 | protocol                         | removed, evaluation fails. Always HTTPS                                          |
 | managerPort = 1514               | default is now 1517; 1514 and 1515 give a warning                                |
 | managerAddress = "host:port"     | refused; use `managerPort` and `managerPathPrefix`                               |
-| enrollmentPasswordFile           | still works, but add `tls.*` or prefer `enrollmentTokenFile`                     |
+| only managerAddress              | evaluation fails until you configure trust, see [TLS](#tls-verification)         |
+| only enrollmentPasswordFile      | the same; add `tls.*` or switch to `enrollmentTokenFile`                         |
 | `<client>` in extraConfig        | warning; the agent reads `<agent>` now                                           |
 | `<client_buffer>`, `<labels>`    | warning; ignored by the agent                                                    |
 | `agent-auth`                     | `wazuh-agent-auth`                                                               |

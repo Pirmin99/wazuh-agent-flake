@@ -131,6 +131,16 @@ in
       systemd.tmpfiles.rules = [ "f /run/enrollment-token 0600 root root - not-a-token" ];
       services.wazuh-agent.enrollmentTokenFile = "/run/enrollment-token";
     };
+
+    # Verification asked for, but no CA: the module relies on the agent
+    # refusing this instead of falling back to no verification.
+    noca = {
+      imports = [ common ];
+      services.wazuh-agent = {
+        autoEnroll = true;
+        tls.verificationMode = "full";
+      };
+    };
   };
 
   testScript = ''
@@ -250,6 +260,10 @@ in
         token.succeed("systemctl restart wazuh-agentd || true")
         token.sleep(10)
         token.fail("journalctl -u fake-manager | grep REQUEST")
+
+    with subtest("verification without a CA is refused"):
+        noca.wait_until_succeeds("journalctl -u wazuh-agentd | grep '(4118)'", timeout=120)
+        noca.fail("journalctl -u fake-manager | grep REQUEST")
 
     with subtest("no daemon has logged an error"):
         agent.sleep(15)

@@ -408,8 +408,12 @@ in
           against the CAs trusted by the operating system, "none" nothing.
 
           With null the agent decides at startup: "certificate" when caFile is
-          set, otherwise "full" when /var/lib/wazuh-agent/etc/certs/root-ca.pem
-          exists (an enrollment token installs it), otherwise "none".
+          set, "full" once an enrollment token has installed the CA. Without
+          either it would accept any server, so null then fails evaluation.
+
+          "full" and "certificate" need a CA: caFile, enrollmentTokenFile or an
+          existing /var/lib/wazuh-agent/etc/certs/root-ca.pem. If there is none
+          the agent refuses to start.
         '';
       };
 
@@ -542,6 +546,21 @@ in
         assertion = !(cfg.tls.verificationMode == "system" && cfg.tls.caFile != null);
         message = ''services.wazuh-agent.tls: caFile cannot be combined with verificationMode = "system"; the agent refuses to start.'';
       }
+      {
+        # Only the unset mode falls back to no verification. An explicit "full"
+        # or "certificate" without a CA makes the agent refuse to start.
+        assertion =
+          cfg.tls.verificationMode != null || cfg.tls.caFile != null || cfg.enrollmentTokenFile != null;
+        message = ''
+          services.wazuh-agent: nothing tells the agent how to verify the manager's TLS certificate, so it would
+          accept any server. Set one of:
+            - enrollmentTokenFile: the token pins the manager's CA
+            - tls.caFile together with tls.verificationMode = "full"
+            - tls.verificationMode = "full" alone, if /var/lib/wazuh-agent/etc/certs/root-ca.pem already exists
+            - tls.verificationMode = "system", for a certificate from a publicly trusted CA
+            - tls.verificationMode = "none", to accept any server
+        '';
+      }
     ]
     ++ lib.mapAttrsToList (name: file: {
       assertion = file == null || !lib.hasPrefix builtins.storeDir (toString file);
@@ -552,14 +571,7 @@ in
     }) secretFiles;
 
     warnings =
-      lib.optional
-        (cfg.tls.verificationMode == null && cfg.tls.caFile == null && cfg.enrollmentTokenFile == null)
-        ''
-          services.wazuh-agent: nothing tells the agent how to verify the manager's TLS certificate. Unless
-          /var/lib/wazuh-agent/etc/certs/root-ca.pem already exists, it connects without any verification.
-          Set enrollmentTokenFile or tls.caFile, or tls.verificationMode to state the choice explicitly.
-        ''
-      ++ lib.optional (cfg.managerPort == 1514 || cfg.managerPort == 1515) ''
+      lib.optional (cfg.managerPort == 1514 || cfg.managerPort == 1515) ''
         services.wazuh-agent.managerPort is ${toString cfg.managerPort}, which a 5.0 manager uses for the legacy
         protocol of 4.x agents. 5.0 agents need its HTTPS port, 1517 by default.
       ''
