@@ -1,0 +1,76 @@
+name: CI
+
+# Both events run on purpose: a push tests the branch itself, a pull request
+# (also from a fork) tests the result of merging it.
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer commit replaces the run of an older one, except on main.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  quick:
+    name: Format and flake check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+
+      # --ci makes treefmt exit non-zero if it had to change a file.
+      - name: Check formatting
+        run: nix fmt -- --ci
+
+      - name: Show what is not formatted
+        if: failure()
+        run: git diff
+
+      - name: Flake check
+        run: nix flake check -L
+
+  vm-test:
+    name: VM test
+    runs-on: ubuntu-24.04
+    # Compiles Wazuh from source, about 15 minutes in all.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Also opens /dev/kvm to the Nix build users.
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+
+      - name: Check KVM and disk space
+        run: |
+          ls -l /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          nix config show system-features | tee /dev/stderr | grep -qw kvm
+          nproc
+          free -h
+          df -h /nix
+
+      - name: Build Wazuh
+        run: nix build -L --no-link .#wazuh-agent
+
+      - name: Run the VM test
+        run: nix build -L --no-link .#vm-test
+
+      # QEMU falls back to slow emulation without a word if KVM is unusable.
+      - name: Check that the VMs ran on KVM
+        run: |
+          nix log .#vm-test > vm-test.log
+          grep 'Detected virtualization' vm-test.log
+          ! grep 'Detected virtualization' vm-test.log | grep -qv 'virtualization kvm'
+
+      - name: Show disk space
+        if: always()
+        run: df -h /nix
