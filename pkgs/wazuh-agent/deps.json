@@ -1,34 +1,95 @@
 {
-  "version": "4.14.11",
-  "depsVer": "56",
-  "srcHash": "sha256-RDplWot1Yvg8GcdTr1Vgnvy40d4ZvBqpKisiokG0HXM=",
   "deps": {
-    "audit-userspace": "sha256-6Coy5e35OwVRYOFLyX9B3q05KHklhR3ICnY44tTTBDQ=",
-    "benchmark": "sha256-lMV6oMsr142+nnfTMsvGRNrw/s3JoJYyBIvm4J+c7Ws=",
-    "bzip2": "sha256-J2iO4DFqZLOeURssIkBwytl8OUpfcR+dBV/BgJ2JW80=",
-    "cJSON": "sha256-2oCfcLfQOsUprmIj1DkL+ibNKfjDLI6LO2Me+hZniS0=",
-    "cpp-httplib": "sha256-ZRdXMmNhFoa5IZunlsNfVKMG6yfcPHLhgH8qCjTKweg=",
-    "curl": "sha256-MM9xQuQoJxjOsjfhe1y/da/NfJ84gKA5xe/qYtsJRwk=",
-    "dbus": "sha256-fGVKyaT2i1DzLWdJIsGP/nQdMoqX15RFdhj8OgekjTo=",
-    "googletest": "sha256-jB6KCn8iHCEl6Z5qy3CdorpHJHa00FfFjeUEvr841Bc=",
-    "libarchive": "sha256-VA/0pV3vp1d4osQFZ6gwZIzlNnuK6hIzZodNlrc074A=",
-    "libbpf-bootstrap": "sha256-b3bQXFpDWCBLnfoKNy8lfROP/4QC/cUkSRNdq5mt8zY=",
-    "libdb": "sha256-fpxE6Mf9sYb/UhqNCFsb+mNNNC3Md37Oofv5qYq13F4=",
-    "libffi": "sha256-DpcfZLrMIglOifA0u6B1tA7MLCwpAO7NeuhYFf1sn2k=",
-    "libpcre2": "sha256-WoDWVNfRSz25+jpJ179EpJhoO0Z4SojOxRSosZR2e5I=",
-    "libplist": "sha256-iCeNS9/BvWo6GlWk89kzaD0nMroJz3p0n+jsjuxAbjw=",
-    "libyaml": "sha256-NdqtYIs3LVzgmfc4wPIb/MA9aSDZL0SDhsWE5mTxN2o=",
-    "lua": "sha256-Iz6H6HEJC9MMS2kqxzvXFDYcFQURSOTu7IKKHfhDbso=",
-    "lzma": "sha256-TODBktQQcrVnmvibtTHvtoXIJnpLfiAFmZFJrBcCgTQ=",
-    "msgpack": "sha256-BtY7zzKJbNCvVIDEARNLGtHBZv2E6+W0hueSEB7oVOI=",
-    "nlohmann": "sha256-zvsHk209W/3T78Xpu408gH1oEnO9rC6Ds9Z67y0RWMQ=",
-    "openssl": "sha256-A4b+Ogv0i64spNF0KlPfmo/LG3NYO6Iuj4p936E3XNk=",
-    "pacman": "sha256-Yxq+Bl7JgttWv+wFzzfDOo9on9f0Fkw5J3KEvXoNDjE=",
-    "popt": "sha256-1ogKBmIsoy3EqjmtXc977y+qgb2TGvvmS6Q0rY/uHao=",
-    "procps": "sha256-Ih85XinRvb5LrMnbOWAu7guuaFqTVDe+DX/rQuMZLQc=",
-    "rocksdb": "sha256-7u1go9Tin3MF55+fXOvUJhF0JhIn8bWn0F2lVWVnVDY=",
-    "rpm": "sha256-nGx7X0Rg6N11GTYRX9yfJP+ukZ6NwrxWqVnelah8+/4=",
-    "sqlite": "sha256-qBv/MLtK/9GwakmD/4jvgntKuuoxkbOa/37bKNHd0AM=",
-    "zlib": "sha256-tZ04FJ8MKexU0nZmEevFpRoDK/lxfjmprwD7bLhTK4s="
-  }
+    "audit-userspace": {
+      "hash": "sha256-av8uMLiJy4qCHNrQ3JIwRdY9aWY0CtymZyCfKNmIPh8=",
+      "ref": "audit-userspace/2.8.4-59d5e5bef591"
+    },
+    "benchmark": {
+      "hash": "sha256-j7hfia6nU7X/AOUK+J/7mYglA1u6kBONzRcxlX/TdXk=",
+      "ref": "benchmark/1.6.1-8f5fe6614d46"
+    },
+    "bzip2": {
+      "hash": "sha256-ONPQTDC/QlPV+1WG6cZ+W+2JWH9hhfKEFkW3k3TZ8pM=",
+      "ref": "bzip2/1.0.8-0073d9226d8e"
+    },
+    "cJSON": {
+      "hash": "sha256-7nPi8dc08QOjtvNpvdDpIBtIKjBD1wbNaRbh/wE+r6Y=",
+      "ref": "cJSON/1.7.18-472ed64f10a7"
+    },
+    "curl": {
+      "hash": "sha256-oJu0Pv++x4oE7cMXnIWKQzDLN8r3Hw7exv4Laf+enlI=",
+      "ref": "curl/8.20.0-6d69c42f1321"
+    },
+    "dbus": {
+      "hash": "sha256-HWvN+yrPaJOWnKro4PFFg6A0UV8B7FYME7Z/ZuiE1Ko=",
+      "ref": "dbus/1.14.10-c85de8956830"
+    },
+    "flatbuffers": {
+      "hash": "sha256-cGKTv3NoF8dMwI8HEzPBruj9OGtp2TqkaonlGLgjSDA=",
+      "ref": "flatbuffers/23.5.26-364ae46ab32a"
+    },
+    "googletest": {
+      "hash": "sha256-fvQ8t8PWgqzSyxIgTCLFVF2QnraN4SOZ/Ll/tGqAwnE=",
+      "ref": "googletest/1.11.0-9f4ca667abe1"
+    },
+    "jwt-cpp": {
+      "hash": "sha256-pXygul1lPd/+WrB9YcGkoyRgGgRUHaOZAOmdxbbfj/c=",
+      "ref": "jwt-cpp/0.7.2-2e67b298f0ce"
+    },
+    "libdb": {
+      "hash": "sha256-t29bPQ7fq8xaHjUganevPHQMRBkR5vPpFDEfrlsCvwE=",
+      "ref": "libdb/18.1.40-5d56139cc3c6"
+    },
+    "libpcre2": {
+      "hash": "sha256-osJ5JA6NHbKysH6mCVtf/6Xwh8n7s216++f8Dopa3YQ=",
+      "ref": "libpcre2/10.42-2064232581d1"
+    },
+    "libyaml": {
+      "hash": "sha256-ht76G22oYuZ2C3Rk5nAc5FB+tnHTSpdeGg7mAZHlbOM=",
+      "ref": "libyaml/0.2.1-229b4c30cca8"
+    },
+    "lua": {
+      "hash": "sha256-ggQjxgJoXNBb5aeuk3EmwYk546dVmoAQjGJgDtpubD0=",
+      "ref": "lua/5.4.8-f80364329a94"
+    },
+    "nlohmann": {
+      "hash": "sha256-juB9OniVafuVPGItGu/8vFBH+EvnSdYST06Dopxuya0=",
+      "ref": "nlohmann/3.11.2-f735a415a35a"
+    },
+    "openssl": {
+      "hash": "sha256-6/UgpZnjBzJK4VWUSbHTaxuBbDkXhDiss9P5oxZjKE4=",
+      "ref": "openssl/3.6.2-675550569237"
+    },
+    "popt": {
+      "hash": "sha256-5tvuyWPjESyiLC1V0MeCrVniMciL7B2sVk5mZY1/Ais=",
+      "ref": "popt/1.18-7ec039de9d3f"
+    },
+    "procps": {
+      "hash": "sha256-wpX9IhQXUMJbeD8SfN/1/MUHnPSYnvPfnbzE60sflc4=",
+      "ref": "procps/3.2.8-45eda413d24d"
+    },
+    "rapidjson": {
+      "hash": "sha256-Hccy/nLwJYBhxboGgkSDBgbv+BkKWvL3zluqSZeSrWU=",
+      "ref": "rapidjson/1.1.0-1bc2d771f620"
+    },
+    "rpm": {
+      "hash": "sha256-2/TumHJ0grPl5MJ1MTrRaV5rZV9rlNkX1c3ABvF9cDY=",
+      "ref": "rpm/4.20.1-5c8b431c2189"
+    },
+    "sqlite": {
+      "hash": "sha256-hxGvgjOuRm3Nlwh4zOuUBS1aldySWQjanPfwxhN0Tns=",
+      "ref": "sqlite/3.53.1-b61321a8459c"
+    },
+    "zlib": {
+      "hash": "sha256-v1mOkE1diy4Bqiy+HXoeVq0SY8QxA03Xb/Cgj20PPDE=",
+      "ref": "zlib/1.3.1-8826ad927fb2"
+    },
+    "zstd": {
+      "hash": "sha256-/Cw/cw1vSiHGLGZ/0HdsDbGHzUQsuOyw62VKd1em0Bg=",
+      "ref": "zstd/1.5.7-c22345437dc8"
+    }
+  },
+  "indexerPluginsHash": "sha256-Ar5PCQSViG6Ub7tQ1/cxSmHmaw7+30Ihmr2WELAZigM=",
+  "srcHash": "sha256-WtKcG6IlFDYfKvNOKCoOzH4d2sPvGIfACPe+lBQk91s=",
+  "version": "5.0.0"
 }

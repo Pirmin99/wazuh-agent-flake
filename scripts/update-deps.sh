@@ -2,56 +2,62 @@
 # Regenerate pkgs/wazuh-agent/deps.json for a Wazuh version bump.
 #
 # Usage:
-#   scripts/update-deps.sh [WAZUH_VERSION [DEPS_VER]]
-#   nix run .#update -- [WAZUH_VERSION [DEPS_VER]]
+#   scripts/update-deps.sh [WAZUH_VERSION]
+#   nix run .#update -- [WAZUH_VERSION]
 #
-# With no arguments it re-prefetches the pinned version (a no-op round-trip,
-# useful to verify the script and the URLs still work).  With a version it
-# prefetches the new source tarball and every external dependency and
-# rewrites deps.json.  DEPS_VER defaults to the currently pinned deps
-# release; the script prints the release upstream builds against
-# (DEPS_VERSION in src/Makefile) so you can decide whether to pass it.
+# With no argument it re-prefetches the pinned version (a no-op round-trip,
+# useful to verify the script and the URLs still work).
 #
-# The dependency *names* are taken from the existing deps.json.  If upstream
-# adds or removes an external dependency, add/remove the key there by hand —
-# the build (make) will tell you via a missing-directory error.
+# Since 5.0.0 upstream has no single DEPS_VERSION any more: every external
+# dependency has its own content-addressed ref in src/deps.lock.mk, and the
+# list a target needs is the Makefile's EXTERNAL_RES.  Both are read from the
+# tagged source, so added, removed and bumped dependencies are picked up
+# without editing deps.json by hand.
 #
-# After updating: nix build .#wazuh-agent — the grep guards in the
-# derivation catch upstream changes that break the Nix patches.
+# libbpf-bootstrap is the exception: the pool only carries prebuilt binaries
+# for it.  default.nix builds those two files from source instead, and fails
+# the build if the pins in upstream's build_ebpf.sh move.
 #
-# Requires: git, curl, jq, nix (nix-prefetch-github is run via nix run if
-# not on PATH).
+# After updating: nix build .#wazuh-agent — the checks in the derivation
+# catch upstream changes that break the Nix patches.
+#
+# Requires: git, curl, jq, make, nix (nix-prefetch-github is run via nix run
+# if not on PATH).
 
 set -euo pipefail
 
 repo_root=$(git rev-parse --show-toplevel)
 deps_json=$repo_root/pkgs/wazuh-agent/deps.json
+pool=https://packages.wazuh.com/deps/pool
 
-current_version=$(jq -r .version "$deps_json")
-version=${1:-$current_version}
-deps_ver=${2:-$(jq -r .depsVer "$deps_json")}
+version=${1:-$(jq -r .version "$deps_json")}
 
-# Informational: the deps release this Wazuh version is built against
-# upstream.  The flake may deliberately pin a different (newer) one.
-upstream_deps_ver=$(curl -fsSL "https://raw.githubusercontent.com/wazuh/wazuh/v${version}/src/Makefile" |
-  sed -n 's/^DEPS_VERSION[[:space:]]*=[[:space:]]*//p' | head -1 | tr -d '[:space:]')
-echo "wazuh v${version}: upstream DEPS_VERSION=${upstream_deps_ver:-unknown}, prefetching deps release ${deps_ver}"
-if [ -n "$upstream_deps_ver" ] && [ "$upstream_deps_ver" != "$deps_ver" ]; then
-  echo "note: differs from the pinned release; pass '${upstream_deps_ver}' as second argument to switch" >&2
-fi
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 
-# SRI hash of a plain file download
-prefetch_file() {
-  nix store prefetch-file --json "$1" | jq -r .hash
+raw=https://raw.githubusercontent.com/wazuh/wazuh/v${version}
+curl -fsSL -o "$work/Makefile" "$raw/src/Makefile"
+curl -fsSL -o "$work/deps.lock.mk" "$raw/src/deps.lock.mk" || {
+  echo "ERROR: v${version} has no src/deps.lock.mk; this script needs Wazuh 5.0.0 or later" >&2
+  exit 1
 }
 
-# SRI hash of the wazuh source (needs submodules, hence nix-prefetch-github)
-prefetch_src() {
-  local out hash
+read -ra dep_names < <(make -s -C "$work" print-EXTERNAL_RES TARGET=agent 2> /dev/null)
+if [ "${#dep_names[@]}" -eq 0 ]; then
+  echo "ERROR: could not read EXTERNAL_RES from src/Makefile" >&2
+  exit 1
+fi
+echo "wazuh v${version}: ${#dep_names[@]} external dependencies for TARGET=agent"
+
+# prefetch_github REPO [FLAG...]: SRI hash of wazuh/REPO at the release tag.
+# nix-prefetch-github, because the wazuh source needs its submodules.
+prefetch_github() {
+  local repo=$1 out hash
+  shift
   if command -v nix-prefetch-github > /dev/null; then
-    out=$(nix-prefetch-github --fetch-submodules --rev "v${version}" wazuh wazuh)
+    out=$(nix-prefetch-github "$@" --rev "v${version}" wazuh "$repo")
   else
-    out=$(nix run nixpkgs#nix-prefetch-github -- --fetch-submodules --rev "v${version}" wazuh wazuh)
+    out=$(nix run nixpkgs#nix-prefetch-github -- "$@" --rev "v${version}" wazuh "$repo")
   fi
   hash=$(jq -r '.hash // .sha256' <<< "$out")
   case $hash in
@@ -61,25 +67,47 @@ prefetch_src() {
 }
 
 echo "prefetching wazuh source v${version} (with submodules, can take a while)..."
-src_hash=$(prefetch_src)
+src_hash=$(prefetch_github wazuh --fetch-submodules)
 echo "  srcHash: $src_hash"
 
-base="https://packages.wazuh.com/deps/${deps_ver}/libraries/sources"
-mapfile -t dep_names < <(jq -r '.deps | keys[]' "$deps_json")
+# Index templates that are compiled into the agent, released in lockstep.
+indexer_plugins_hash=$(prefetch_github wazuh-indexer-plugins)
+echo "  indexerPluginsHash: $indexer_plugins_hash"
 
-deps_obj='{}'
+# Runs in the background, one per dependency: writes $work/<name>.json.
+prefetch_dep() {
+  local name=$1 ref hash
+  ref=$(sed -n "s|^DEP_REF_${name} := ||p" "$work/deps.lock.mk")
+  if [ -z "$ref" ]; then
+    echo "ERROR: no DEP_REF_${name} in src/deps.lock.mk" >&2
+    return 1
+  fi
+  hash=$(nix store prefetch-file --json "$pool/$ref/sources/${name}.tar.gz" | jq -er .hash)
+  jq -n --arg n "$name" --arg r "$ref" --arg h "$hash" \
+    '{($n): {ref: $r, hash: $h}}' > "$work/$name.json"
+  echo "  $ref"
+}
+
+echo "prefetching dependencies..."
+pids=()
+files=()
 for name in "${dep_names[@]}"; do
-  echo "prefetching ${name}..."
-  hash=$(prefetch_file "$base/${name}.tar.gz")
-  deps_obj=$(jq --arg n "$name" --arg h "$hash" '. + {($n): $h}' <<< "$deps_obj")
+  [ "$name" != libbpf-bootstrap ] || continue
+  prefetch_dep "$name" &
+  pids+=("$!")
+  files+=("$work/$name.json")
 done
+for pid in "${pids[@]}"; do
+  wait "$pid" || { echo "ERROR: prefetching a dependency failed" >&2; exit 1; }
+done
+deps_obj=$(jq -s add "${files[@]}")
 
-jq -n \
+jq -nS \
   --arg version "$version" \
-  --arg depsVer "$deps_ver" \
   --arg srcHash "$src_hash" \
+  --arg indexerPluginsHash "$indexer_plugins_hash" \
   --argjson deps "$deps_obj" \
-  '{version: $version, depsVer: $depsVer, srcHash: $srcHash, deps: $deps}' \
+  '{version: $version, srcHash: $srcHash, indexerPluginsHash: $indexerPluginsHash, deps: $deps}' \
   > "${deps_json}.new"
 mv "${deps_json}.new" "$deps_json"
 
