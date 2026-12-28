@@ -166,5 +166,9 @@ the Nix store.
     nix flake check           # eval checks of the module, does not build Wazuh
     nix build .#vm-test       # boot the module in VMs (needs KVM, builds Wazuh)
     nix fmt                   # format
+    nix fmt -- --ci           # same, but fails if a file was not formatted
     nix develop               # shell with nixfmt, statix, deadnix
     nix run .#update -- 5.x.y # prefetch all hashes for a version bump (writes pkgs/wazuh-agent/deps.json)
+
+GitHub Actions runs the format check, `nix flake check` and the VM test on every
+push and pull request, see `.github/workflows/ci.yml`.
