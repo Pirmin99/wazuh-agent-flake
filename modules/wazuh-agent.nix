@@ -4,23 +4,28 @@
 #
 # Runtime state layout (nothing outside this path):
 #   /var/lib/wazuh-agent/   — persistent state: logs, queue, client.keys,
-#                              ossec.conf, databases, PID files, sockets
+#                              reenroll.secret, certs, ossec.conf, databases,
+#                              PID files, sockets
 #
-# The Nix store holds binaries, rulesets, and default templates (read-only).
+# The Nix store holds binaries, SCA policies, and default templates (read-only).
 #
 # Service design:
 #   wazuh-agent.target groups one unit per daemon.  Each daemon runs in the
 #   foreground (-f) as a Type=simple service, so systemd supervises it
 #   directly: crashes are noticed and restarted, stop kills the cgroup, and
 #   no pkill/pgrep machinery is needed.  wazuh-agent-setup.service prepares
-#   /var/lib/wazuh-agent (config, rulesets, symlinks) before any daemon
+#   /var/lib/wazuh-agent (config, policies, symlinks) before any daemon
 #   starts and re-runs on nixos-rebuild switch.
 #
-# Socket ownership:
-#   wazuh-modulesd starts as root, creates control/upgrade/wmodules sockets,
-#   then drops to the wazuh user internally.  After the privilege drop it
-#   needs CAP_CHOWN to change socket ownership — without it, bind() fails
-#   with EPERM.  CAP_CHOWN is therefore included in the capability sets.
+#   wazuh-agent.service runs nothing itself.  It exists because the agent
+#   calls "systemctl reload|restart wazuh-agent" on itself, for example to
+#   apply a group configuration pushed by the manager; it passes both on to
+#   the daemon units.
+#
+# Ownership:
+#   Same as upstream's installer: directories that root-run daemons execute
+#   or load files from belong to root, so the unprivileged wazuh user (which
+#   wazuh-agentd drops to) cannot replace anything root later runs.
 
 {
   config,
@@ -33,43 +38,70 @@ let
   cfg = config.services.wazuh-agent;
   pkg = cfg.package;
 
-  managerServers =
-    if cfg.managerAddresses != [ ] then
-      cfg.managerAddresses
-    else
-      lib.optional (cfg.managerAddress != null) cfg.managerAddress;
+  home = "/var/lib/wazuh-agent";
 
-  enrollmentEnabled = cfg.autoEnroll || cfg.enrollmentPasswordFile != null;
+  # 5.0 folds address, port and URL prefix into a single <endpoint>. A bare
+  # IPv6 literal needs brackets there.
+  isBareIPv6 = addr: lib.length (lib.splitString ":" addr) > 2 && !lib.hasPrefix "[" addr;
+  managerHost =
+    if cfg.managerAddress == null then
+      ""
+    else if isBareIPv6 cfg.managerAddress then
+      "[${cfg.managerAddress}]"
+    else
+      cfg.managerAddress;
+  endpoint = "${managerHost}:${toString cfg.managerPort}/${cfg.managerPathPrefix}";
+
+  enrollmentEnabled =
+    cfg.autoEnroll || cfg.enrollmentPasswordFile != null || cfg.enrollmentTokenFile != null;
+
+  # Options naming files whose content must stay out of the Nix store. Always
+  # rendered with toString: interpolating a path literal would copy it there.
+  secretFiles = {
+    inherit (cfg) enrollmentPasswordFile enrollmentTokenFile;
+    "tls.clientKeyFile" = cfg.tls.clientKeyFile;
+  };
+
+  # Only what is set: without any of it the agent picks its own default, see
+  # the description of tls.verificationMode. The files are copied by
+  # wazuh-agent-setup so that the unprivileged wazuh-agentd can read them.
+  tlsConf = lib.concatStrings (
+    lib.optional (
+      cfg.tls.verificationMode != null
+    ) "      <verification_mode>${cfg.tls.verificationMode}</verification_mode>\n"
+    ++ lib.optional (
+      cfg.tls.caFile != null
+    ) "      <certificate_authorities>etc/manager-ca.pem</certificate_authorities>\n"
+    ++ lib.optionals (cfg.tls.clientCertificateFile != null) [
+      "      <certificate>etc/agent-cert.pem</certificate>\n"
+      "      <key>etc/agent-key.pem</key>\n"
+    ]
+  );
 
   ossecConf = pkgs.writeText "ossec.conf" ''
     <ossec_config>
 
       <!-- ── Manager connection ─────────────────────────────────────── -->
-      <client>
-        ${lib.concatMapStrings (addr: ''
-          <server>
-            <address>${addr}</address>
-            <port>${toString cfg.managerPort}</port>
-            <protocol>${cfg.protocol}</protocol>
-          </server>
-        '') managerServers}
+      <agent>
+        <manager>
+          <endpoint>${lib.escapeXML endpoint}</endpoint>
+        </manager>
+        ${lib.optionalString (tlsConf != "") "<ssl>\n${tlsConf}    </ssl>"}
         <notify_time>10</notify_time>
-        <time-reconnect>60</time-reconnect>
         <auto_restart>yes</auto_restart>
-        <crypto_method>aes</crypto_method>
         <enrollment>
           <enabled>${if enrollmentEnabled then "yes" else "no"}</enabled>
           ${lib.optionalString (
             cfg.enrollmentPasswordFile != null
           ) "<authorization_pass_path>etc/authd.pass</authorization_pass_path>"}
         </enrollment>
-      </client>
+      </agent>
 
-      <client_buffer>
-        <disabled>no</disabled>
-        <queue_size>5000</queue_size>
-        <events_per_second>500</events_per_second>
-      </client_buffer>
+      <!-- Remote upgrades run upstream's DEB/RPM installer; the package comes
+           from Nix here. -->
+      <agent-upgrade>
+        <enabled>no</enabled>
+      </agent-upgrade>
 
       <!-- ── Rootkit detection ───────────────────────────────────────── -->
       <rootcheck>
@@ -92,7 +124,6 @@ let
         <synchronization>
           <enabled>yes</enabled>
           <interval>5m</interval>
-          <max_eps>50</max_eps>
           <integrity_interval>24h</integrity_interval>
         </synchronization>
       </wodle>
@@ -101,7 +132,6 @@ let
       <syscheck>
         <disabled>${if cfg.enableSyscheck then "no" else "yes"}</disabled>
         <frequency>43200</frequency>
-        <scan_on_start>yes</scan_on_start>
         <directories>/etc,/usr/bin,/usr/sbin</directories>
         <directories>/bin,/sbin,/boot</directories>
         <!-- NixOS-specific: watch the live system profile -->
@@ -121,7 +151,11 @@ let
         <ignore>/sys/kernel/security</ignore>
         <ignore>/sys/kernel/debug</ignore>
         <ignore type="sregex">.log$|.swp$</ignore>
-        <nodiff>/etc/ssl/private.key</nodiff>
+        <nodiff type="sregex">^/etc/ssl/private/|^/etc/pki/tls/private/</nodiff>
+        <nodiff>/etc/shadow</nodiff>
+        <nodiff>/etc/shadow-</nodiff>
+        <nodiff>/etc/gshadow</nodiff>
+        <nodiff>/etc/gshadow-</nodiff>
         <skip_nfs>yes</skip_nfs>
         <skip_dev>yes</skip_dev>
         <skip_proc>yes</skip_proc>
@@ -131,7 +165,6 @@ let
         <synchronization>
           <enabled>yes</enabled>
           <interval>5m</interval>
-          <max_eps>50</max_eps>
           <integrity_interval>24h</integrity_interval>
         </synchronization>
       </syscheck>
@@ -172,7 +205,6 @@ let
         <enabled>${if cfg.enableSca then "yes" else "no"}</enabled>
         <scan_on_start>yes</scan_on_start>
         <interval>12h</interval>
-        <skip_nfs>yes</skip_nfs>
         <policies>
           ${lib.concatMapStrings (p: "<policy>ruleset/sca/${p}</policy>\n          ") cfg.scaPolicies}
         </policies>
@@ -183,8 +215,11 @@ let
     </ossec_config>
   '';
 
+  systemctl = "${config.systemd.package}/bin/systemctl";
+
   # The daemons drop privileges themselves; the sets below are what they need
-  # after the drop.  Kept identical across daemons for simplicity.
+  # after the drop.  The same for every daemon, except for what a daemon lists
+  # in extraCapabilities.
   capabilities = [
     "CAP_NET_RAW"
     "CAP_NET_ADMIN"
@@ -194,25 +229,29 @@ let
     "CAP_SETGID"
     "CAP_SETUID"
     "CAP_CHOWN"
+    # The daemons chmod their databases on start, whoever owns them.
+    "CAP_FOWNER"
   ];
 
   environment = [
-    # Point all Wazuh binaries at /var/lib/wazuh-agent instead of the
-    # compile-time /var/ossec default.
-    "WAZUH_HOME=/var/lib/wazuh-agent"
-    "WAZUH_BINDIR=${pkg}/opt/wazuh-agent/bin"
+    # Without this the daemons take the directory above their own binary,
+    # which is the read-only store.
+    "WAZUH_AGENT_HOME=${home}"
     # logcollector dlopens libsystemd for the journald log format.
     "LD_LIBRARY_PATH=${pkgs.systemd}/lib"
   ];
 
-  # PATH for the daemons: active-response scripts (execd) and the command/
-  # full_command localfiles above (df, netstat, last) run external tools.
+  # PATH for the daemons: active responses (execd: iptables, passwd), SCA
+  # policy commands and the command/full_command localfiles above (df,
+  # netstat, last) run external tools. NixOS adds coreutils, grep, sed,
+  # findutils and systemd to every service by itself.
   daemonPath = with pkgs; [
-    coreutils
     bash
-    procps
-    findutils
+    gawk
+    iptables
     nettools
+    procps
+    shadow
     util-linux
   ];
 
@@ -231,10 +270,28 @@ let
         "network-online.target"
       ];
       wants = [ "network-online.target" ];
+      # Before every start, not once in the setup unit: wazuh-agentd deletes a
+      # token the manager has rejected, and a start that finds neither token
+      # nor CA would go on to enroll without verifying the manager. Once the
+      # CA is there the token has served its purpose.
+      serviceConfig = lib.optionalAttrs (cfg.enrollmentTokenFile != null) {
+        ExecStartPre = pkgs.writeShellScript "wazuh-agent-enrollment-token" ''
+          if [ ! -e ${home}/etc/certs/root-ca.pem ]; then
+            install -m 0600 -o root -g root \
+              ${lib.escapeShellArg (toString cfg.enrollmentTokenFile)} \
+              ${home}/etc/enrollment_token
+          fi
+        '';
+      };
     };
     wazuh-syscheckd = {
       description = "Wazuh Agent File Integrity Monitoring Daemon";
       after = [ "wazuh-agentd.service" ];
+      # Loads the eBPF program of <whodata><provider>ebpf</provider>.
+      extraCapabilities = [
+        "CAP_BPF"
+        "CAP_PERFMON"
+      ];
     };
     wazuh-logcollector = {
       description = "Wazuh Agent Log Collection Daemon";
@@ -254,7 +311,10 @@ let
     after = [ "wazuh-agent-setup.service" ] ++ daemon.after;
     requires = [ "wazuh-agent-setup.service" ];
     wants = daemon.wants or [ ];
-    partOf = [ "wazuh-agent.target" ];
+    partOf = [
+      "wazuh-agent.target"
+      "wazuh-agent.service"
+    ];
     wantedBy = [ "wazuh-agent.target" ];
     path = daemonPath;
 
@@ -262,21 +322,33 @@ let
     # not only when the unit file itself does.
     restartTriggers = [ ossecConf ];
 
-    serviceConfig = {
+    serviceConfig = (daemon.serviceConfig or { }) // {
       Type = "simple";
       ExecStart = "${pkg}/opt/wazuh-agent/bin/${name} -f";
-      WorkingDirectory = "/var/lib/wazuh-agent";
+      WorkingDirectory = home;
       User = "root";
       Restart = "on-failure";
       RestartSec = "10s";
+      LimitNOFILE = 65536;
       Environment = environment;
-      AmbientCapabilities = capabilities;
-      CapabilityBoundingSet = capabilities;
+      AmbientCapabilities = capabilities ++ (daemon.extraCapabilities or [ ]);
+      CapabilityBoundingSet = capabilities ++ (daemon.extraCapabilities or [ ]);
     };
   };
 
 in
 {
+
+  imports = [
+    (lib.mkRemovedOptionModule [ "services" "wazuh-agent" "managerAddresses" ] ''
+      Wazuh 5.0 agents connect to exactly one manager; the 4.x failover list
+      no longer exists. Set services.wazuh-agent.managerAddress to that manager,
+      or to a load balancer in front of the cluster nodes.
+    '')
+    (lib.mkRemovedOptionModule [ "services" "wazuh-agent" "protocol" ] ''
+      Wazuh 5.0 agents always talk HTTPS over TCP. Remove the option.
+    '')
+  ];
 
   options.services.wazuh-agent = {
 
@@ -292,33 +364,79 @@ in
     managerAddress = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "IP address or hostname of the Wazuh manager. Shorthand for a single-element managerAddresses.";
-      example = "192.168.1.100";
-    };
-
-    managerAddresses = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
-      default = [ ];
-      description = "IP addresses or hostnames of Wazuh managers, tried in order (failover). Takes precedence over managerAddress.";
-      example = [
-        "wazuh1.example.org"
-        "wazuh2.example.org"
-      ];
+      description = ''
+        IP address or hostname of the Wazuh manager, or of a load balancer in
+        front of a manager cluster. Only the host: port and URL prefix have
+        their own options.
+      '';
+      example = "wazuh.example.org";
     };
 
     managerPort = lib.mkOption {
       type = lib.types.port;
-      default = 1514;
-      description = "Port the Wazuh manager listens on.";
+      default = 1517;
+      description = ''
+        HTTPS port of the Wazuh manager. Carries events as well as enrollment;
+        the 4.x ports 1514 and 1515 are not used by 5.0 agents.
+      '';
     };
 
-    protocol = lib.mkOption {
-      type = lib.types.enum [
-        "tcp"
-        "udp"
-      ];
-      default = "tcp";
-      description = "Transport protocol to connect to the manager.";
+    managerPathPrefix = lib.mkOption {
+      type = lib.types.strMatching "([^/[:space:]]([^[:space:]]*[^/[:space:]])?)?";
+      default = "wazuh-manager";
+      description = ''
+        URL path prefix the manager serves its endpoints under, without
+        leading or trailing slash. Must match <remote><https><global_prefix>
+        on the manager; an empty string stands for a manager without prefix.
+      '';
+    };
+
+    tls = {
+      verificationMode = lib.mkOption {
+        type = lib.types.nullOr (
+          lib.types.enum [
+            "full"
+            "certificate"
+            "system"
+            "none"
+          ]
+        );
+        default = null;
+        description = ''
+          How the manager's TLS certificate is verified: "full" checks CA and
+          hostname, "certificate" only the CA, "system" checks CA and hostname
+          against the CAs trusted by the operating system, "none" nothing.
+
+          With null the agent decides at startup: "certificate" when caFile is
+          set, otherwise "full" when /var/lib/wazuh-agent/etc/certs/root-ca.pem
+          exists (an enrollment token installs it), otherwise "none".
+        '';
+      };
+
+      caFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        description = ''
+          PEM bundle with the CA that signed the manager's certificate. Not
+          needed with enrollmentTokenFile, which makes the agent fetch and pin
+          the CA and follow later CA rotations; a caFile is never updated by
+          the manager.
+        '';
+        example = lib.literalExpression "./wazuh-root-ca.pem";
+      };
+
+      clientCertificateFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        description = "PEM client certificate presented to the manager (mTLS). Requires clientKeyFile.";
+      };
+
+      clientKeyFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        description = "Private key of clientCertificateFile. Must be a runtime path outside the Nix store.";
+        example = "/run/secrets/wazuh-agent-key";
+      };
     };
 
     enableSyscheck = lib.mkOption {
@@ -336,18 +454,39 @@ in
     autoEnroll = lib.mkOption {
       type = lib.types.bool;
       default = false;
-      description = "Auto-enroll with the manager via the enrollment protocol on first start. Implied by enrollmentPasswordFile.";
+      description = ''
+        Let the agent enroll itself with the manager, and re-enroll when the
+        manager no longer knows its key. Implied by enrollmentTokenFile and
+        enrollmentPasswordFile.
+      '';
+    };
+
+    enrollmentTokenFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = ''
+        File containing an enrollment token created on a 5.0 manager. The
+        recommended way to enroll: the agent verifies the manager against the
+        CA the token pins and installs that CA for all later connections. An
+        agent that already has a client.keys but no CA only installs the CA
+        and keeps its identity.
+
+        Must be a runtime path outside the Nix store (agenix, sops-nix, ...).
+        The file is not read any more once the agent has the CA.
+      '';
+      example = "/run/secrets/wazuh-enrollment-token";
     };
 
     enrollmentPasswordFile = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
       description = ''
-        File containing the enrollment (authd) password. Copied to
-        WAZUH_HOME/etc/authd.pass on service start and used by wazuh-agentd
-        to enroll itself when no client.keys exists yet. Setting this enables
-        enrollment. Use a runtime path (e.g. from agenix/sops-nix), not a
-        path literal — literals are copied into the world-readable Nix store.
+        File containing the shared enrollment (authd) password, for managers
+        with <auth><use_password> enabled. Copied to etc/authd.pass on service
+        start. Does not establish trust in the manager by itself: combine it
+        with the tls options, or prefer enrollmentTokenFile.
+
+        Must be a runtime path outside the Nix store (agenix, sops-nix, ...).
       '';
       example = "/run/secrets/wazuh-enrollment-password";
     };
@@ -361,7 +500,7 @@ in
     scaPolicies = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ "generic/sca_distro_independent_linux.yml" ];
-      description = "List of SCA policy files to evaluate, relative to WAZUH_HOME/ruleset/sca/.";
+      description = "List of SCA policy files to evaluate, relative to /var/lib/wazuh-agent/ruleset/sca/.";
     };
 
     extraConfig = lib.mkOption {
@@ -382,60 +521,124 @@ in
 
     assertions = [
       {
-        assertion = managerServers != [ ];
-        message = "services.wazuh-agent: set managerAddress or managerAddresses.";
+        assertion = cfg.managerAddress != null;
+        message = "services.wazuh-agent: set managerAddress.";
       }
-    ];
+      {
+        assertion =
+          cfg.managerAddress == null
+          || builtins.match "[^/:[:space:]]+|\\[[^][:space:]]+]" cfg.managerAddress != null
+          || (isBareIPv6 cfg.managerAddress && builtins.match "[^][/[:space:]]+" cfg.managerAddress != null);
+        message = ''
+          services.wazuh-agent.managerAddress must be a plain host name or IP address, got "${toString cfg.managerAddress}".
+          Use managerPort and managerPathPrefix for the other parts of the endpoint.
+        '';
+      }
+      {
+        assertion = (cfg.tls.clientCertificateFile == null) == (cfg.tls.clientKeyFile == null);
+        message = "services.wazuh-agent.tls: clientCertificateFile and clientKeyFile must be set together.";
+      }
+      {
+        assertion = !(cfg.tls.verificationMode == "system" && cfg.tls.caFile != null);
+        message = ''services.wazuh-agent.tls: caFile cannot be combined with verificationMode = "system"; the agent refuses to start.'';
+      }
+    ]
+    ++ lib.mapAttrsToList (name: file: {
+      assertion = file == null || !lib.hasPrefix builtins.storeDir (toString file);
+      message = ''
+        services.wazuh-agent.${name} points into the world-readable Nix store. Use a string with a
+        runtime path such as "/run/secrets/...", not a path literal.
+      '';
+    }) secretFiles;
+
+    warnings =
+      lib.optional
+        (cfg.tls.verificationMode == null && cfg.tls.caFile == null && cfg.enrollmentTokenFile == null)
+        ''
+          services.wazuh-agent: nothing tells the agent how to verify the manager's TLS certificate. Unless
+          /var/lib/wazuh-agent/etc/certs/root-ca.pem already exists, it connects without any verification.
+          Set enrollmentTokenFile or tls.caFile, or tls.verificationMode to state the choice explicitly.
+        ''
+      ++ lib.optional (cfg.managerPort == 1514 || cfg.managerPort == 1515) ''
+        services.wazuh-agent.managerPort is ${toString cfg.managerPort}, which a 5.0 manager uses for the legacy
+        protocol of 4.x agents. 5.0 agents need its HTTPS port, 1517 by default.
+      ''
+      ++
+        map
+          (tag: ''
+            services.wazuh-agent.extraConfig contains <${tag}>, which Wazuh 5.0 ignores. See the migration
+            notes in the README of wazuh-agent-flake.
+          '')
+          (
+            lib.filter (tag: lib.hasInfix "<${tag}>" cfg.extraConfig) [
+              "client"
+              "client_buffer"
+              "labels"
+            ]
+          );
 
     users.users.wazuh = {
       isSystemUser = true;
       group = "wazuh";
       description = "Wazuh agent daemon user";
-      home = "/var/lib/wazuh-agent";
+      inherit home;
     };
     users.groups.wazuh = { };
 
     systemd = {
 
-      # Created by systemd-tmpfiles on boot and on nixos-rebuild switch.
-      # Layout derived from the reference wazuh/wazuh-agent:4.14.1 Docker image.
-      # 0770 for directories daemons write into at runtime; 0750 for the rest.
-      tmpfiles.rules = [
-        "d /var/lib/wazuh-agent                         0750 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/etc                     0770 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/logs                    0770 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/logs/wazuh              0770 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/tmp                     0770 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/backup                  0750 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/agentless               0750 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/active-response         0750 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/active-response/bin     0750 wazuh wazuh -"
-        # Holds the modern.bpf.o symlink; wazuh-syscheckd resolves the BPF
-        # object relative to its cwd, which is this directory's parent.
-        "d /var/lib/wazuh-agent/lib                     0750 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/queue                   0750 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/queue/alerts            0770 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/queue/diff              0750 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/queue/fim               0750 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/queue/fim/db            0750 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/queue/logcollector      0750 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/queue/rids              0750 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/queue/sockets           0770 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/queue/syscollector      0750 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/queue/syscollector/db   0750 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/queue/db                0750 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/var                     0770 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/var/run                 0770 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/var/incoming            0770 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/var/upgrade             0770 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/var/wodles              0770 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/var/selinux             0770 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/wodles                  0750 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/ruleset                 0750 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/ruleset/decoders        0750 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/ruleset/rules           0750 wazuh wazuh -"
-        "d /var/lib/wazuh-agent/ruleset/sca             0750 wazuh wazuh -"
-      ];
+      # Created by systemd-tmpfiles on boot and on nixos-rebuild switch, which
+      # also corrects the ownership of directories left by 4.x. Owners and
+      # modes follow upstream's installer (src/init/inst-functions.sh).
+      tmpfiles.settings.wazuh-agent =
+        let
+          dir = user: mode: {
+            d = {
+              inherit user mode;
+              group = "wazuh";
+            };
+          };
+        in
+        lib.mapAttrs' (path: lib.nameValuePair "${home}${path}") {
+          "" = dir "root" "0750";
+          "/active-response" = dir "root" "0750";
+          "/active-response/bin" = dir "root" "0750";
+          "/backup" = dir "root" "0750";
+          "/bin" = dir "root" "0750";
+          "/etc" = dir "root" "0770";
+          # The agent replaces its own CA here when the manager publishes a new
+          # one, and must not be able to touch root's files next to it.
+          "/etc/certs" = dir "root" "1770";
+          "/etc/shared" = dir "root" "0770";
+          # Holds the modern.bpf.o symlink; wazuh-syscheckd resolves the BPF
+          # object relative to its cwd, which is this directory's parent.
+          "/lib" = dir "root" "0750";
+          "/logs" = dir "wazuh" "0770";
+          "/logs/wazuh" = dir "wazuh" "0750";
+          "/queue" = dir "wazuh" "0770";
+          "/queue/agent_info" = dir "wazuh" "0750";
+          "/queue/agent_info/db" = dir "wazuh" "0750";
+          "/queue/diff" = dir "wazuh" "0750";
+          "/queue/fim" = dir "wazuh" "0750";
+          "/queue/fim/db" = dir "wazuh" "0750";
+          "/queue/logcollector" = dir "wazuh" "0750";
+          "/queue/rids" = dir "wazuh" "0750";
+          "/queue/sca" = dir "wazuh" "0750";
+          "/queue/sca/db" = dir "wazuh" "0750";
+          "/queue/sockets" = dir "wazuh" "0770";
+          "/queue/syscollector" = dir "wazuh" "0750";
+          "/queue/syscollector/db" = dir "wazuh" "0750";
+          "/ruleset" = dir "root" "0750";
+          "/ruleset/sca" = dir "root" "0750";
+          "/tmp" = dir "root" "1770";
+          "/var" = dir "root" "0750";
+          "/var/audit" = dir "root" "0750";
+          "/var/incoming" = dir "root" "0770";
+          "/var/run" = dir "root" "0770";
+          "/var/upgrade" = dir "root" "0750";
+          "/var/wodles" = dir "root" "0770";
+          "/wodles" = dir "root" "0750";
+        };
 
       targets.wazuh-agent = {
         description = "Wazuh Security Agent";
@@ -456,72 +659,112 @@ in
             Type = "oneshot";
             RemainAfterExit = true;
             ExecStart = pkgs.writeShellScript "wazuh-agent-setup" ''
+              set -eu
+              cd ${home}
+              share=${pkg}/opt/wazuh-agent
+
+              # ── Upgrade from 4.x ───────────────────────────────────────────
+              # VERSION.json exists since 5.0. Like upstream's packages, drop the
+              # inventory databases with the 4.x schema; they are rebuilt by the
+              # next scan. client.keys and everything else is kept.
+              if [ ! -e VERSION.json ]; then
+                rm -f queue/fim/db/fim.db queue/syscollector/db/local.db
+                rm -rf queue/alerts
+              fi
+              install -m 0440 -o root -g wazuh $share/VERSION.json VERSION.json
+
               # ── Config files ───────────────────────────────────────────────
-              install -m 0640 -o wazuh -g wazuh \
-                ${ossecConf} /var/lib/wazuh-agent/etc/ossec.conf
-              install -m 0640 -o wazuh -g wazuh \
-                ${pkg}/opt/wazuh-agent/etc/internal_options.conf \
-                /var/lib/wazuh-agent/etc/internal_options.conf
+              install -m 0640 -o root -g wazuh ${ossecConf} etc/ossec.conf
+              install -m 0640 -o root -g wazuh $share/etc/internal_options.conf etc/
+              install -m 0640 -o root -g wazuh \
+                $share/queue/syscollector/norm_config.json queue/syscollector/
+              if [ ! -e etc/local_internal_options.conf ]; then
+                install -m 0640 -o root -g wazuh $share/etc/local_internal_options.conf etc/
+              fi
 
               # Create empty client.keys on first run; preserved on restarts
               # so enrollment survives a service restart.
-              if [ ! -f /var/lib/wazuh-agent/etc/client.keys ]; then
-                install -m 0640 -o wazuh -g wazuh /dev/null \
-                  /var/lib/wazuh-agent/etc/client.keys
+              if [ ! -e etc/client.keys ]; then
+                install -m 0640 -o root -g wazuh /dev/null etc/client.keys
               fi
 
-              ${
-                if cfg.enrollmentPasswordFile != null then
-                  ''
-                    install -m 0640 -o wazuh -g wazuh \
-                      ${cfg.enrollmentPasswordFile} /var/lib/wazuh-agent/etc/authd.pass
-                  ''
-                else
-                  ''
-                    rm -f /var/lib/wazuh-agent/etc/authd.pass
-                  ''
-              }
+              # ── Secrets and certificates ───────────────────────────────────
+              # Removing an option removes the copy.
+              ${lib.concatStringsSep "\n" (
+                lib.mapAttrsToList
+                  (
+                    name: file:
+                    if file == null then
+                      "rm -f etc/${name}"
+                    else
+                      "install -m 0640 -o root -g wazuh ${lib.escapeShellArg file} etc/${name}"
+                  )
+                  {
+                    "authd.pass" = lib.mapNullable toString cfg.enrollmentPasswordFile;
+                    "agent-key.pem" = lib.mapNullable toString cfg.tls.clientKeyFile;
+                    # Public, so a path literal may go through the store.
+                    "agent-cert.pem" = lib.mapNullable (f: "${f}") cfg.tls.clientCertificateFile;
+                    "manager-ca.pem" = lib.mapNullable (f: "${f}") cfg.tls.caFile;
+                  }
+              )}
 
-              # Ruleset: copy each subdirectory individually so new ones are added on upgrade.
-              for subdir in decoders rules sca; do
-                if [ ! -d /var/lib/wazuh-agent/ruleset/$subdir ]; then
-                  cp -r ${pkg}/opt/wazuh-agent/ruleset/$subdir /var/lib/wazuh-agent/ruleset/$subdir
-                  chown -R wazuh:wazuh /var/lib/wazuh-agent/ruleset/$subdir
+              # ── Log files ──────────────────────────────────────────────────
+              # Whichever daemon logs first would otherwise create them as root.
+              for log in ossec.log ossec.json active-responses.log; do
+                if [ ! -e logs/$log ]; then
+                  install -m 0660 -o wazuh -g wazuh /dev/null logs/$log
                 fi
               done
 
-              # etc/shared: copy once, then ensure it stays writable.
-              # wazuh-agentd writes merged.mg here (pushed by the manager).
-              if [ ! -d /var/lib/wazuh-agent/etc/shared ]; then
-                cp -r ${pkg}/opt/wazuh-agent/etc/shared /var/lib/wazuh-agent/etc/shared
-              fi
-              chown -R wazuh:wazuh /var/lib/wazuh-agent/etc/shared
-              chmod -R u+w         /var/lib/wazuh-agent/etc/shared
+              # ── SCA policies ───────────────────────────────────────────────
+              # Refresh the shipped ones, keep any the user added next to them.
+              cp -rT --no-preserve=mode,ownership $share/ruleset/sca ruleset/sca
+              chown -R root:wazuh ruleset/sca
+              chmod -R u=rwX,g=rX,o= ruleset/sca
 
-              # ── bin/ symlinks ──────────────────────────────────────────────
-              # wazuh-execd resolves $WAZUH_HOME/bin/wazuh-control via execve()
-              # rather than $WAZUH_BINDIR. Symlink every store binary into the
-              # writable bin/ so that lookup always succeeds.
-              mkdir -p /var/lib/wazuh-agent/bin
-              for bin in ${pkg}/opt/wazuh-agent/bin/*; do
-                ln -sf "$bin" /var/lib/wazuh-agent/bin/$(basename "$bin")
-              done
-
-              # ── lib/modern.bpf.o symlink ───────────────────────────────────
-              # wazuh-syscheckd chdir()s to $WAZUH_HOME and then resolves the
-              # BPF object as the relative path "lib/modern.bpf.o" (abspath()
-              # expands against cwd, so the store rpath does not help here).
-              # libbpf.so needs no symlink: libfimebpf.so dlopens it by soname
-              # and finds it through its own rpath into the store.
-              mkdir -p /var/lib/wazuh-agent/lib
-              ln -sf ${pkg}/opt/wazuh-agent/lib/modern.bpf.o \
-                /var/lib/wazuh-agent/lib/modern.bpf.o
+              # ── Links into the store ───────────────────────────────────────
+              # The daemons look these up relative to their home: bin/ for
+              # wazuh-control, active-response/bin/ for responses, and
+              # lib/modern.bpf.o for eBPF whodata. libbpf.so needs no link:
+              # libfimebpf.so finds it through its own rpath.
+              find bin active-response/bin -maxdepth 1 -type l -delete
+              ln -sfn -t bin $share/bin/*
+              ln -sfn -t active-response/bin $share/active-response/bin/*
+              ln -sfn $share/lib/modern.bpf.o lib/modern.bpf.o
 
               # ── Clean up stale runtime state ───────────────────────────────
-              rm -f /var/lib/wazuh-agent/var/run/wazuh-*.pid
-              # execq is a named pipe; wazuh-execd re-creates it on start.
-              rm -f /var/lib/wazuh-agent/queue/alerts/execq
+              rm -f var/run/wazuh-*.pid
             '';
+          };
+        };
+
+        # ── Handle for the agent's own "systemctl reload|restart" ──────────
+        wazuh-agent = {
+          description = "Wazuh Security Agent control";
+          partOf = [ "wazuh-agent.target" ];
+          wantedBy = [ "wazuh-agent.target" ];
+          # Also brings the daemons back after "systemctl stop wazuh-agent".
+          wants = map (name: "${name}.service") (lib.attrNames daemons);
+
+          serviceConfig = {
+            Type = "oneshot";
+            RemainAfterExit = true;
+            ExecStart = "${pkgs.coreutils}/bin/true";
+            # As "wazuh-control reload": wazuh-agentd stays up and is told by
+            # SIGUSR1 that the other daemons run with the new configuration.
+            ExecReload = [
+              "${systemctl} restart ${
+                lib.concatMapStringsSep " " (name: "${name}.service") (
+                  lib.remove "wazuh-agentd" (lib.attrNames daemons)
+                )
+              }"
+              "${systemctl} kill --signal=SIGUSR1 --kill-whom=main wazuh-agentd.service"
+            ];
+            TimeoutStartSec = 180;
+            # No process has this PID file as its own. wazuh-control reads the
+            # property to see that this installation runs under systemd, and
+            # then uses systemctl instead of starting daemons outside of it.
+            PIDFile = "${home}/var/run/wazuh-agentd.pid";
           };
         };
 
@@ -530,7 +773,7 @@ in
 
     };
 
-    # Make wazuh-control and agent-auth available system-wide.
+    # Make wazuh-control and wazuh-agent-auth available system-wide.
     environment.systemPackages = [ pkg ];
 
   };

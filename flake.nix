@@ -18,6 +18,12 @@
       packages.${system} = {
         wazuh-agent = pkgs.callPackage ./pkgs/wazuh-agent { };
         default = self.packages.${system}.wazuh-agent;
+
+        # Boots the module in a VM.  Not among the checks, because it needs the
+        # full Wazuh build.  Run with:  nix build .#vm-test
+        vm-test = pkgs.testers.runNixOSTest (
+          import ./tests/vm.nix { module = self.nixosModules.wazuh-agent; }
+        );
       };
 
       # Overlay so consumers can get the package through their own pkgs:
@@ -43,13 +49,14 @@
       };
 
       # Regenerate pkgs/wazuh-agent/deps.json for a version bump:
-      #   nix run .#update -- 4.15.0
+      #   nix run .#update -- 5.0.1
       apps.${system}.update = {
         type = "app";
         program = nixpkgs.lib.getExe (
           pkgs.writeShellApplication {
             name = "update-deps";
             runtimeInputs = with pkgs; [
+              gnumake
               git
               curl
               jq
@@ -61,59 +68,11 @@
         );
       };
 
-      # Eval-only smoke test of the NixOS module — renders the systemd units
-      # without building Wazuh itself.  Run with:  nix flake check
-      checks.${system}.module =
-        let
-          eval = nixpkgs.lib.nixosSystem {
-            inherit system;
-            modules = [
-              self.nixosModules.wazuh-agent
-              {
-                services.wazuh-agent = {
-                  enable = true;
-                  managerAddresses = [
-                    "wazuh1.example.org"
-                    "wazuh2.example.org"
-                  ];
-                  enrollmentPasswordFile = "/run/secrets/wazuh-enrollment-password";
-                };
-                system.stateVersion = "25.11";
-              }
-            ];
-          };
-          units = eval.config.systemd.units;
-          # Discard string context: the check only inspects the rendered unit
-          # text and must not pull in a full Wazuh build.
-          rendered = builtins.unsafeDiscardStringContext ''
-            === wazuh-agent.target ===
-            ${units."wazuh-agent.target".text}
-            === wazuh-agent-setup.service ===
-            ${units."wazuh-agent-setup.service".text}
-            === wazuh-execd.service ===
-            ${units."wazuh-execd.service".text}
-            === wazuh-agentd.service ===
-            ${units."wazuh-agentd.service".text}
-            === wazuh-syscheckd.service ===
-            ${units."wazuh-syscheckd.service".text}
-            === wazuh-logcollector.service ===
-            ${units."wazuh-logcollector.service".text}
-            === wazuh-modulesd.service ===
-            ${units."wazuh-modulesd.service".text}
-          '';
-        in
-        pkgs.runCommand "wazuh-module-eval-check"
-          {
-            inherit rendered;
-            passAsFile = [ "rendered" ];
-          }
-          ''
-            grep -q -- "wazuh-agentd -f" "$renderedPath"
-            grep -q "Requires=wazuh-agent-setup.service" "$renderedPath"
-            grep -q "PartOf=wazuh-agent.target" "$renderedPath"
-            grep -q "Restart=on-failure" "$renderedPath"
-            touch $out
-          '';
+      # Fast, does not build Wazuh.  Run with:  nix flake check
+      checks.${system}.module = import ./tests/module.nix {
+        inherit pkgs nixpkgs;
+        module = self.nixosModules.wazuh-agent;
+      };
 
     };
 }
